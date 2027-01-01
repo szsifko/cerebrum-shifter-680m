@@ -1104,22 +1104,26 @@ class Engine:
                     done = pos
                 # Checkpoint snapshots (~63 MiB state each) crash radv's vkQueueSubmit
                 # when GPU headroom is gone. Measured on a vision-loaded EXL3 server:
-                # ~0.3 GiB headroom fits 4 snapshots, the 5th crashes; after a vision
-                # request in the same generation the ViT residue leaves <126 MiB, and
-                # only PROMPT_SAVE (63 MiB) reliably fits. So: full checkpoint layers
-                # until an image is fed in this generation, PROMPT_SAVE-only after.
+                # 252 MiB (4 snapshots) fits, 315 MiB (5) crashes; after a vision
+                # request the ViT residue leaves <126 MiB. Budget rules:
+                # - pin/sys/split: ALWAYS skipped under vision (the tools header
+                #   triggers sys, and 4 active + prompt_save = 315 MiB would crash
+                #   even text-only tool conversations).
+                # - preuser/query: the chat-reuse layers; kept until the first image
+                #   in this generation (189 MiB total with prompt_save, proven),
+                #   dropped after (PROMPT_SAVE-only, 63 MiB, proven post-vision).
                 if kind == "pin":
                     slot = self._choose_pin_slot()
                     toks = list(prompt[:done])
                     key = prefix_key(self.model_fp, toks)
                     self.pinned.pop(slot, None)
-                    if not self.vision_used and self.call(op="snapshot", slot=slot, kv=True).get("ok"):
+                    if not self.vision and self.call(op="snapshot", slot=slot, kv=True).get("ok"):
                         self.pinned[slot] = {"tokens": toks, "key": key, "last_used": time.monotonic()}
                         self._save_pin_to_disk(slot, toks, key)
                         last_ck = (slot, toks)
                 elif kind == "active_sys":
                     self.active.pop(ACTIVE_SYS_SLOT, None)
-                    if not self.vision_used and self.call(op="snapshot", slot=ACTIVE_SYS_SLOT, kv=False).get("ok"):
+                    if not self.vision and self.call(op="snapshot", slot=ACTIVE_SYS_SLOT, kv=False).get("ok"):
                         self.active[ACTIVE_SYS_SLOT] = list(prompt[:done])
                         last_ck = (ACTIVE_SYS_SLOT, list(prompt[:done]))
                 elif kind == "active_preuser":
@@ -1134,7 +1138,7 @@ class Engine:
                         last_ck = (ACTIVE_QUERY_SLOT, list(prompt[:done]))
                 elif kind == "active_split":
                     self.active.pop(ACTIVE_SPLIT_SLOT, None)
-                    if not self.vision_used and self.call(op="snapshot", slot=ACTIVE_SPLIT_SLOT, kv=False).get("ok"):
+                    if not self.vision and self.call(op="snapshot", slot=ACTIVE_SPLIT_SLOT, kv=False).get("ok"):
                         self.active[ACTIVE_SPLIT_SLOT] = list(prompt[:done])
                         last_ck = (ACTIVE_SPLIT_SLOT, list(prompt[:done]))
 
