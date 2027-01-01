@@ -969,13 +969,18 @@ class Engine:
                 # cached text conversation would otherwise stack on top of the
                 # vision working set and crash radv's vkQueueSubmit.
                 self.vision_used = True
-                for slot in list(self.active) + list(self.pinned):
+                for slot in list(self.active) + list(self.pinned) + [PROMPT_SAVE_SLOT]:
                     try:
                         self.call(op="free_snapshot", slot=slot)
                     except Exception:
                         pass
                 self.active = {}
                 self.pinned = {}
+                # The previous turn's end-of-prompt state snapshot (63 MiB) would
+                # otherwise sit in GPU memory during the ViT encode: fresh
+                # generations fit the ~250-317 MiB vision working set in the
+                # ~317 MiB headroom only with ZERO snapshots resident.
+                self.prompt_snapshot = None
         self.ensure_active_live()
         self.fg_saved_tokens = None
         if len(prompt) >= self.capacity:
