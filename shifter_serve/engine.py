@@ -1081,9 +1081,11 @@ class Engine:
                     done = pos
                 # Vision-loaded engines leave only ~0.3 GiB GPU headroom; the ~63 MiB
                 # per-checkpoint state/KV snapshots crash radv's vkQueueSubmit past ~4.
-                # Under vision keep only the two chat-reuse layers (preuser/query,
-                # 126 MiB) + PROMPT_SAVE (63 MiB) = 189 MiB, well under the proven
-                # ~252 MiB that fits; skip pin/active_sys/active_split instead.
+                # Under vision keep only the query layer (63 MiB) + PROMPT_SAVE
+                # (63 MiB) = 126 MiB: a vision request beforehand leaves ViT working
+                # memory behind and drops headroom below 189 MiB (proven by the
+                # vision->roundtrip crash on :8050); 126 MiB fits the measured
+                # >=63/<189 MiB window. preuser/sys/split/pin skipped under vision.
                 if kind == "pin":
                     slot = self._choose_pin_slot()
                     toks = list(prompt[:done])
@@ -1100,7 +1102,7 @@ class Engine:
                         last_ck = (ACTIVE_SYS_SLOT, list(prompt[:done]))
                 elif kind == "active_preuser":
                     self.active.pop(ACTIVE_PREU_SLOT, None)
-                    if self.call(op="snapshot", slot=ACTIVE_PREU_SLOT, kv=False).get("ok"):
+                    if not self.vision and self.call(op="snapshot", slot=ACTIVE_PREU_SLOT, kv=False).get("ok"):
                         self.active[ACTIVE_PREU_SLOT] = list(prompt[:done])
                         last_ck = (ACTIVE_PREU_SLOT, list(prompt[:done]))
                 elif kind == "active_query":
