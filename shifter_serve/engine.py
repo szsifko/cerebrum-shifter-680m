@@ -164,6 +164,7 @@ class Engine:
         self.vocab = 0
         self.spec_k = 0
         self.vision = False
+        self.vision_used = False  # image fed in this worker generation? (see prepare())
         self.eos = tuple(eos)
         self.model_fp = model_fingerprint(model)
         if draft:
@@ -289,6 +290,7 @@ class Engine:
         fails, and the failed request is not replayed.
         """
         self.generation += 1
+        self.vision_used = False  # fresh worker process: no ViT residue yet
         self.tokens = []
         self.active = {}
         self.prompt_snapshot = None
@@ -953,6 +955,14 @@ class Engine:
            preloaded at startup and surviving session clears / background requests)
         4. `self.disk_pins` (additional persisted KV+GDN prefixes on disk, loaded on demand)
         """
+        # A vision request in this worker generation leaves ViT working memory
+        # behind and shrinks the GPU headroom (measured: <126 MiB after vision,
+        # >=~63 MiB). From the first image on, checkpoint snapshots drop to
+        # PROMPT_SAVE only so a later tool round-trip cannot crash radv.
+        # Reset on worker restart (_recover). Text-only generations keep the
+        # full checkpoint cache.
+        if images:
+            self.vision_used = True
         self.ensure_active_live()
         self.fg_saved_tokens = None
         if len(prompt) >= self.capacity:
@@ -1079,40 +1089,39 @@ class Engine:
                     fed += pos - done
                     self._progress_ctx["base"] = fed
                     done = pos
-                # Vision-loaded engines leave only ~0.3 GiB GPU headroom; the ~63 MiB
-                # per-checkpoint state/KV snapshots crash radv's vkQueueSubmit past ~4.
-                # Under vision keep only the query layer (63 MiB) + PROMPT_SAVE
-                # (63 MiB) = 126 MiB: a vision request beforehand leaves ViT working
-                # memory behind and drops headroom below 189 MiB (proven by the
-                # vision->roundtrip crash on :8050); 126 MiB fits the measured
-                # >=63/<189 MiB window. preuser/sys/split/pin skipped under vision.
+                # Checkpoint snapshots (~63 MiB state each) crash radv's vkQueueSubmit
+                # when GPU headroom is gone. Measured on a vision-loaded EXL3 server:
+                # ~0.3 GiB headroom fits 4 snapshots, the 5th crashes; after a vision
+                # request in the same generation the ViT residue leaves <126 MiB, and
+                # only PROMPT_SAVE (63 MiB) reliably fits. So: full checkpoint layers
+                # until an image is fed in this generation, PROMPT_SAVE-only after.
                 if kind == "pin":
                     slot = self._choose_pin_slot()
                     toks = list(prompt[:done])
                     key = prefix_key(self.model_fp, toks)
                     self.pinned.pop(slot, None)
-                    if not self.vision and self.call(op="snapshot", slot=slot, kv=True).get("ok"):
+                    if not self.vision_used and self.call(op="snapshot", slot=slot, kv=True).get("ok"):
                         self.pinned[slot] = {"tokens": toks, "key": key, "last_used": time.monotonic()}
                         self._save_pin_to_disk(slot, toks, key)
                         last_ck = (slot, toks)
                 elif kind == "active_sys":
                     self.active.pop(ACTIVE_SYS_SLOT, None)
-                    if not self.vision and self.call(op="snapshot", slot=ACTIVE_SYS_SLOT, kv=False).get("ok"):
+                    if not self.vision_used and self.call(op="snapshot", slot=ACTIVE_SYS_SLOT, kv=False).get("ok"):
                         self.active[ACTIVE_SYS_SLOT] = list(prompt[:done])
                         last_ck = (ACTIVE_SYS_SLOT, list(prompt[:done]))
                 elif kind == "active_preuser":
                     self.active.pop(ACTIVE_PREU_SLOT, None)
-                    if not self.vision and self.call(op="snapshot", slot=ACTIVE_PREU_SLOT, kv=False).get("ok"):
+                    if not self.vision_used and self.call(op="snapshot", slot=ACTIVE_PREU_SLOT, kv=False).get("ok"):
                         self.active[ACTIVE_PREU_SLOT] = list(prompt[:done])
                         last_ck = (ACTIVE_PREU_SLOT, list(prompt[:done]))
                 elif kind == "active_query":
                     self.active.pop(ACTIVE_QUERY_SLOT, None)
-                    if self.call(op="snapshot", slot=ACTIVE_QUERY_SLOT, kv=False).get("ok"):
+                    if not self.vision_used and self.call(op="snapshot", slot=ACTIVE_QUERY_SLOT, kv=False).get("ok"):
                         self.active[ACTIVE_QUERY_SLOT] = list(prompt[:done])
                         last_ck = (ACTIVE_QUERY_SLOT, list(prompt[:done]))
                 elif kind == "active_split":
                     self.active.pop(ACTIVE_SPLIT_SLOT, None)
-                    if not self.vision and self.call(op="snapshot", slot=ACTIVE_SPLIT_SLOT, kv=False).get("ok"):
+                    if not self.vision_used and self.call(op="snapshot", slot=ACTIVE_SPLIT_SLOT, kv=False).get("ok"):
                         self.active[ACTIVE_SPLIT_SLOT] = list(prompt[:done])
                         last_ck = (ACTIVE_SPLIT_SLOT, list(prompt[:done]))
 
