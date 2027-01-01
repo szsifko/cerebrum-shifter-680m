@@ -181,6 +181,38 @@ std::filesystem::path find_engram_file(const std::filesystem::path &modelPath) {
       }
     }
   }
+  // Actionable hint: flag ngram tables in unsupported formats (e.g. the EXL3
+  // branch's ngram_embedding.safetensors, which exl3_loader.cpp skips). Without
+  // this the PLE-disabled state is silent and looks like a model-quality bug.
+  {
+    std::set<std::string> flagged;
+    std::error_code ec;
+    for (const auto &dir : dirs) {
+      if (!std::filesystem::is_directory(dir)) continue;
+      for (const auto &e : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec) break;
+        const std::string name = e.path().filename().string();
+        if (name.find("ngram") == std::string::npos) continue;
+        const std::string ext = e.path().extension().string();
+        if (ext != ".safetensors" && ext != ".gguf" && ext != ".bin" &&
+            ext != ".dat" && ext != ".pt" && ext != ".npy")
+          continue;
+        flagged.insert((dir / name).string());
+      }
+      if (ec) break;
+    }
+    if (!flagged.empty()) {
+      std::fprintf(stderr,
+                   "ple: warning: model dir contains ngram table(s) in an unsupported format:\n");
+      for (const auto &f : flagged)
+        std::fprintf(stderr, "ple:   %s\n", f.c_str());
+      std::fprintf(stderr,
+                   "ple: hint: PLE injection stays disabled; copy an unsloth engram GGUF into the "
+                   "model dir as one of:\n"
+                   "ple:   Qwen4-35B-A3B-engram-{Q8_0,Q5_1,IQ4_NL,BF16}.gguf_file or "
+                   "engram-{Q8_0,Q5_1,IQ4_NL}.gguf_file\n");
+    }
+  }
   return {};
 }
 

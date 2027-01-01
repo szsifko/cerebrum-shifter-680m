@@ -16,6 +16,16 @@ Reference guide for `serve.py` (OpenAI-compatible HTTP server) and `build/engine
 | **Inkling-2-Mini** ([`chrisjaustin/Inkling-2-Mini-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF)) | `inkling-2-mini` | `--spec-k 7 --mtp-vocab 0` (when `--draft` is passed) | Pass `--draft models/inkling2/Inkling-2-Mini-DSpark.gguf` |
 | **Qwen3.6-35B-A3B** ([`hif1000/Qwen3.6-35B-A3B-SQ4-GGUF`](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF)) | `qwen3.6-35b-a3b-sq4` | `--spec-k 3 --mtp-vocab 65536` | — |
 
+> **Note — Qwen4 PLE engram files:** the engine auto-detects only GGUF engrams named
+> `Qwen4-35B-A3B-engram-{Q8_0,Q5_1,IQ4_NL,BF16}.gguf_file` (or `engram-*.gguf_file`) next to the
+> model or in `../qwen4/`. Files in other formats are **not** loadable and get skipped — e.g. the
+> `ngram_embedding.safetensors` shipped with the `turboderp/Qwen4-35B-A3B-exl3` branch (19.4 GiB,
+> skipped by `exl3_loader.cpp`). The server then runs with PLE injection disabled, which silently
+> degrades code/structured output while prose still looks fine. The engine now warns at startup
+> when it finds such a file and prints the expected names. Fix: drop an unsloth engram GGUF
+> (IQ4_NL ≈ 10.7 GiB, Q5_1 ≈ 14.3 GiB, Q8_0 ≈ 20.3 GiB) into the model dir under one of the
+> expected filenames, or pass it explicitly via `--engram`. See issue #109.
+
 Key `serve.py` flags:
 
 - `--model PATH`, `--engram PATH`, `--mmproj PATH|none`, `--draft PATH`
