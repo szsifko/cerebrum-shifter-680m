@@ -527,9 +527,41 @@ class Model:
                     pinfo = self._bg_promoted_info
                     if pinfo is not None and comp_res.session_key and pinfo["session_key"] == comp_res.session_key:
                         self._bg_promoted_info = None
+        tools = body.get("tools")
         prompt, keys, spans, msgs_sub, sentinels = self._render_and_encode(
-            msgs, body.get("tools"), tkw, add_generation_prompt=True
+            msgs, tools, tkw, add_generation_prompt=True
         )
+        # Per-request visibility: what did the client actually send? (OWUI sends
+        # every globally-enabled connector schema into the prompt regardless of
+        # the chat-window toggles - this line makes that measurable.)
+        n_tools = len(tools) if tools else 0
+        names = ""
+        if n_tools:
+            names = ", ".join(
+                (t.get("function") or {}).get("name") or t.get("name") or "?" for t in tools[:12]
+            )
+            if n_tools > 12:
+                names += ", ..."
+        sys.stderr.write(
+            f"serve: chat req: {len(msgs)} msgs, {n_tools} tools"
+            + (f" [{names}]" if names else "")
+            + f", prompt {len(keys)} tok / cap {self.engine.capacity}\n"
+        )
+        if tools and len(keys) >= self.engine.capacity:
+            # Capacity guard: the client rendered its whole tool library into
+            # the prompt and it does not fit the KV capacity. Degrade instead
+            # of failing the request: drop the tool definitions (logged loudly)
+            # and serve the conversation as a plain chat.
+            sys.stderr.write(
+                f"serve: capacity guard: {len(keys)}-tok prompt with {n_tools} tools "
+                f"exceeds capacity {self.engine.capacity} - dropping tool definitions, "
+                f"serving as plain chat\n"
+            )
+            body.pop("tools", None)
+            body.pop("tool_choice", None)
+            prompt, keys, spans, msgs_sub, sentinels = self._render_and_encode(
+                msgs, None, tkw, add_generation_prompt=True
+            )
         return prompt, keys, spans, (msgs_sub, sentinels, comp_res, tok_delta)
 
     def notify_turn_finished(self, orig_messages, assistant_msg, tools, tkw):
