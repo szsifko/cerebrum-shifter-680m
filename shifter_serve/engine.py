@@ -962,7 +962,20 @@ class Engine:
         # Reset on worker restart (_recover). Text-only generations keep the
         # full checkpoint cache.
         if images:
-            self.vision_used = True
+            if not self.vision_used:
+                # First image in this generation: reclaim the checkpoint GPU
+                # memory BEFORE the ViT arena allocates. Active/pinned snapshots
+                # (~63 MiB each state, pinned KV much more) left over from a
+                # cached text conversation would otherwise stack on top of the
+                # vision working set and crash radv's vkQueueSubmit.
+                self.vision_used = True
+                for slot in list(self.active) + list(self.pinned):
+                    try:
+                        self.call(op="free_snapshot", slot=slot)
+                    except Exception:
+                        pass
+                self.active = {}
+                self.pinned = {}
         self.ensure_active_live()
         self.fg_saved_tokens = None
         if len(prompt) >= self.capacity:
