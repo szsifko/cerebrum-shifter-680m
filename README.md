@@ -15,6 +15,67 @@ Headlined by **[Qwen4-35B-A3B](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B
 
 ---
 
+## Cerebrum fork: production notes on a Radeon 680M (gfx1033) — szsifko
+
+This fork tracks upstream `master` (`bb0a4c4`) and adds fixes + notes from a
+daily-driver deployment on a **Beelink SER5 MAX** (Ryzen 7 6800U / Radeon 680M,
+`gfx1033` RDNA2 Wave32 path, 32 GB LPDDR5 shared UMA: device-local ≈11.5 GiB +
+host/GTT ≈5.8 GiB, NVMe, Ubuntu 26.04, Mesa 26.2.4, kernel 7.0.0-56).
+
+**Model:** `turboderp/Qwen4-35B-A3B-exl3` branch `3.17bpw_h4_ng8` (EXL3 safetensors,
+13.7 GiB arenas) + unsloth `Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` (10.7 GiB) for the
+PLE n-gram table + `mmproj-qwen4-F16.gguf` (vision). Tokenizer/template:
+`Qwen/Qwen4-35B-A3B` `tokenizer-compat/` (see the fixed template below).
+
+**Run config:** engine master `bb0a4c4`, pure-Vulkan build, `ENGINE_NO_WMMA=1` (RDNA2),
+`ENGINE_DENSE_SQ=4`, `--spec-k 3`, capacity 8192–16384, GPU DPM `auto`.
+
+> Do **not** force GPU DPM `high` on a 65 W APU: the forced-idle GPU steals the CPU
+> power budget (CPU drops to ~1.09 GHz; CPU-side services collapse to 5–7 tok/s).
+
+**Measured (GPU `auto`, real chat traffic through serve.py, 01.01.2027):**
+
+| Metric | Value |
+|---|---|
+| Prefill, 10K-token prompt | ~350 tok/s (28.6 s) |
+| Decode, real chat (`--spec-k 3`) | 14.1–19.3 tok/s (MTP ~1.7–2.7 tok/round accepted) |
+| Vision (dog collage → "9") | 14.2 s E2E; prefill 136.8 tok/s (819 image+text tok), decode 15.5 tok/s (`--spec-k 0`) |
+| Server load (EXL3 + engram + mmproj) | ~65 s, resident 17.0 GiB, PLE engram 160M rows loaded |
+| llama.cpp Q3_K_XL CPU reference (same box) | pp128 68.29 / tg128 11.02, prefill ~48–68 tok/s |
+
+**Fixes on this fork (merged into `master`):**
+
+1. `5409ae0` — **actionable engram warning** (refs busterwood/shifter-780m#109):
+   `find_engram_file()` now prints unsupported ngram files found in the model dir
+   (e.g. the EXL3 branch's un-loadable `ngram_embedding.safetensors`) together with
+   the expected GGUF names, instead of failing silently with a verbose-only warning.
+   SERVING.md documents the requirement. Without a PLE engram the engine runs degraded
+   (prose fine, code/structured output collapses).
+2. `7173ec0` — **vision + prefix-cache snapshot crash fix**: with `--mmproj` loaded the
+   GPU headroom is ~0.3 GiB (resident 17.0 of ~17.3 GiB); serve.py's prefix-cache
+   checkpoint loop takes up to five ~63 MiB state snapshots per request on multi-turn
+   conversations, and the 5th/6th allocation crashes radv (`vkQueueSubmit`, VkResult -4,
+   "Not enough memory for command submission"), killing the worker. Tool-result
+   round-trips (assistant.tool_calls + tool-role history) generate all checkpoint
+   splits and crashed deterministically. Fix: skip checkpoint snapshots (pin +
+   active_*) when vision is loaded; PROMPT_SAVE and the live cache remain. Also
+   registers a `fromjson` filter so templates can parse OpenAI-spec JSON-string tool
+   `arguments`. Tool suite 5/5 after the fix, zero worker retirements.
+3. `chat_template.qwen4-exl3-fixed.jinja` (repo root) — the EXL3 branch's template
+   raises `Unexpected argument types. Expected dict.` on OpenAI-spec JSON-string tool
+   arguments. Copy it over the model dir's `chat_template.jinja`; it parses string
+   arguments via the `fromjson` filter from fix 2.
+
+**Operational notes for 32 GB UMA boxes:** a gemma-class voice model (~5 GiB) + a
+Qwen4 llama.cpp expert (~6.5 GiB) + shifter EXL3 (17 GiB) do NOT fit together — run
+one heavy instance at a time, or pause a neighbour. serve.py's Python deps work from
+an extracted-wheel prefix (`PYTHONPATH`; tokenizers/jinja2/PIL/numpy/requests/
+huggingface_hub/tqdm/pyyaml/filelock — no fastapi/uvicorn needed). Engine-CLI
+synthetic-id benchmarks are not representative of chat throughput; measure through
+the serving path.
+
+---
+
 ## Why run this on a Zen 4 / Radeon 780M?
 
 Zen 4 laptops and mini-PCs with a Radeon 780M iGPU and unified DDR5 memory can comfortably hold 35B MoE models, but generic Vulkan backends leave huge prompt-processing speed on the table when reading large codebases or multi-turn chats.
