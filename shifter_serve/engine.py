@@ -312,6 +312,17 @@ class Engine:
 
     def _request(self, **req):
         """Send one request and read its reply; no recovery, so restart can reuse it."""
+        _dbg = os.environ.get("SHIFTER_DEBUG_OPS")
+        if _dbg:
+            try:
+                small = {}
+                for k, v in req.items():
+                    sv = str(v)
+                    small[k] = sv if len(sv) <= 400 else f"<{type(v).__name__} len={len(v) if hasattr(v, '__len__') else '?'}>"
+                with open(_dbg, "a") as f:
+                    f.write(json.dumps({"gen": getattr(self, "generation", -1), **small}, default=str) + "\n")
+            except Exception:
+                pass
         p = self.p
         if p is None:
             raise WorkerFailure(self.broken_reason or "engine process is not running")
@@ -1068,33 +1079,37 @@ class Engine:
                     fed += pos - done
                     self._progress_ctx["base"] = fed
                     done = pos
+                # Vision-loaded engines leave only ~0.3 GiB GPU headroom; the ~63 MiB
+                # per-checkpoint state/KV snapshots crash radv's vkQueueSubmit past ~4.
+                # Skip checkpoint snapshots when vision is active (PROMPT_SAVE below still
+                # fits, the live "live@" cache keeps working without these layers).
                 if kind == "pin":
                     slot = self._choose_pin_slot()
                     toks = list(prompt[:done])
                     key = prefix_key(self.model_fp, toks)
                     self.pinned.pop(slot, None)
-                    if self.call(op="snapshot", slot=slot, kv=True).get("ok"):
+                    if not self.vision and self.call(op="snapshot", slot=slot, kv=True).get("ok"):
                         self.pinned[slot] = {"tokens": toks, "key": key, "last_used": time.monotonic()}
                         self._save_pin_to_disk(slot, toks, key)
                         last_ck = (slot, toks)
                 elif kind == "active_sys":
                     self.active.pop(ACTIVE_SYS_SLOT, None)
-                    if self.call(op="snapshot", slot=ACTIVE_SYS_SLOT, kv=False).get("ok"):
+                    if not self.vision and self.call(op="snapshot", slot=ACTIVE_SYS_SLOT, kv=False).get("ok"):
                         self.active[ACTIVE_SYS_SLOT] = list(prompt[:done])
                         last_ck = (ACTIVE_SYS_SLOT, list(prompt[:done]))
                 elif kind == "active_preuser":
                     self.active.pop(ACTIVE_PREU_SLOT, None)
-                    if self.call(op="snapshot", slot=ACTIVE_PREU_SLOT, kv=False).get("ok"):
+                    if not self.vision and self.call(op="snapshot", slot=ACTIVE_PREU_SLOT, kv=False).get("ok"):
                         self.active[ACTIVE_PREU_SLOT] = list(prompt[:done])
                         last_ck = (ACTIVE_PREU_SLOT, list(prompt[:done]))
                 elif kind == "active_query":
                     self.active.pop(ACTIVE_QUERY_SLOT, None)
-                    if self.call(op="snapshot", slot=ACTIVE_QUERY_SLOT, kv=False).get("ok"):
+                    if not self.vision and self.call(op="snapshot", slot=ACTIVE_QUERY_SLOT, kv=False).get("ok"):
                         self.active[ACTIVE_QUERY_SLOT] = list(prompt[:done])
                         last_ck = (ACTIVE_QUERY_SLOT, list(prompt[:done]))
                 elif kind == "active_split":
                     self.active.pop(ACTIVE_SPLIT_SLOT, None)
-                    if self.call(op="snapshot", slot=ACTIVE_SPLIT_SLOT, kv=False).get("ok"):
+                    if not self.vision and self.call(op="snapshot", slot=ACTIVE_SPLIT_SLOT, kv=False).get("ok"):
                         self.active[ACTIVE_SPLIT_SLOT] = list(prompt[:done])
                         last_ck = (ACTIVE_SPLIT_SLOT, list(prompt[:done]))
 
@@ -1180,7 +1195,7 @@ class Engine:
         self.last_spec = (0, 0, 0)
         self.last_draft_rounds = 0
         self.last_cached_tokens = 0
-        if 0 < len(self.tokens) <= PIN_MAX_TOKENS:
+        if 0 < len(self.tokens) <= PIN_MAX_TOKENS and not self.vision:
             saved_live = bool(self.call(op="snapshot", slot=EPHEMERAL_SAVE_SLOT, kv=True).get("ok"))
         try:
             self.call(op="reset")

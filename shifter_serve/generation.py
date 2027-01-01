@@ -118,6 +118,10 @@ class Model:
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
         env.globals["raise_exception"] = raise_exception
         env.filters["tojson"] = _tojson
+        def _fromjson(v):
+            return json.loads(v)
+
+        env.filters["fromjson"] = _fromjson
         tmpl_src = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", tmpl_src)
         self.template = env.from_string(tmpl_src)
         self.name = args.name or default_name
