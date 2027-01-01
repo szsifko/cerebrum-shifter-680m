@@ -51,20 +51,38 @@ PLE n-gram table + `mmproj-qwen4-F16.gguf` (vision). Tokenizer/template:
    the expected GGUF names, instead of failing silently with a verbose-only warning.
    SERVING.md documents the requirement. Without a PLE engram the engine runs degraded
    (prose fine, code/structured output collapses).
-2. `7173ec0` — **vision + prefix-cache snapshot crash fix**: with `--mmproj` loaded the
-   GPU headroom is ~0.3 GiB (resident 17.0 of ~17.3 GiB); serve.py's prefix-cache
-   checkpoint loop takes up to five ~63 MiB state snapshots per request on multi-turn
-   conversations, and the 5th/6th allocation crashes radv (`vkQueueSubmit`, VkResult -4,
-   "Not enough memory for command submission"), killing the worker. Tool-result
-   round-trips (assistant.tool_calls + tool-role history) generate all checkpoint
-   splits and crashed deterministically. Fix: skip checkpoint snapshots (pin +
-   active_*) when vision is loaded; PROMPT_SAVE and the live cache remain. Also
-   registers a `fromjson` filter so templates can parse OpenAI-spec JSON-string tool
-   `arguments`. Tool suite 5/5 after the fix, zero worker retirements.
+2. **vision + prefix-cache snapshot crash fix** (chain `7173ec0` → `497b064`,
+   final rules in `bfcfc2d` + `497b064`): with `--mmproj` loaded the GPU headroom
+   is ~0.3 GiB (resident 17.0 of ~17.3 GiB). serve.py's prefix-cache checkpoint
+   loop takes ~63 MiB state snapshots; a multi-turn conversation **with tools**
+   generates all splits (the tools header triggers `active_sys`), and 4 active +
+   prompt_save = 315 MiB crashes radv (`vkQueueSubmit`, VkResult -4, "Not enough
+   memory for command submission") — 252 MiB is the proven fit. A vision request
+   additionally leaves ViT working-memory residue (post-vision headroom <126 MiB),
+   and the previous turn's PROMPT_SAVE snapshot (63 MiB, fixed slot) sits in GPU
+   memory during the ~250–317 MiB ViT encode. Final rules: pin/sys/split
+   snapshots always skipped under vision; preuser/query kept until the first
+   image in a worker generation (189 MiB total — proven with cache hits),
+   PROMPT_SAVE-only (63 MiB) after; all snapshots (active + pinned + PROMPT_SAVE)
+   reclaimed before the first image feed. Also registers a `fromjson` filter so
+   templates can parse OpenAI-spec JSON-string tool `arguments`. Verified: tool
+   suite 5/5, vision-after-text OK, text+tools multi-turn 6/6, checkpoint cache
+   in growing conversations OK, zero retirements.
 3. `chat_template.qwen4-exl3-fixed.jinja` (repo root) — the EXL3 branch's template
    raises `Unexpected argument types. Expected dict.` on OpenAI-spec JSON-string tool
    arguments. Copy it over the model dir's `chat_template.jinja`; it parses string
    arguments via the `fromjson` filter from fix 2.
+
+**Production status (01.01.2027):** this fork's build serves the expert role on
+port 8050 (`cerebrum-shifter.service`: EXL3 + IQ4_NL engram + mmproj-F16,
+capacity 8192, `--spec-k 3 --no-thinking`, GPU DPM `auto`), next to the Gemma
+voice instance on :8051. The upstream llama.cpp Q3_K_XL expert unit stays
+installed-but-disabled for one-command rollback.
+
+**Known trade-off:** after the first image in a worker generation, that
+generation runs PROMPT_SAVE-only (no checkpoint cache) until the next worker
+restart — short chats stay at 1–3 s full-prefill; very long sessions lose
+checkpoint reuse. `vision_used` resets only on worker restart.
 
 **Operational notes for 32 GB UMA boxes:** a gemma-class voice model (~5 GiB) + a
 Qwen4 llama.cpp expert (~6.5 GiB) + shifter EXL3 (17 GiB) do NOT fit together — run
