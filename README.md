@@ -19,8 +19,11 @@ Headlined by **[Qwen4-35B-A3B](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B
 
 This fork tracks upstream `master` (`bb0a4c4`) and adds fixes + notes from a
 daily-driver deployment on a **Beelink SER5 MAX** (Ryzen 7 6800U / Radeon 680M,
-`gfx1033` RDNA2 Wave32 path, 32 GB LPDDR5 shared UMA: device-local ≈11.5 GiB +
-host/GTT ≈5.8 GiB, NVMe, Ubuntu 26.04, Mesa 26.2.4, kernel 7.0.0-56).
+`gfx1033` RDNA2 Wave32 path, 32 GB LPDDR5-6300 shared UMA — **device-local ≈14.7 GiB +
+host/GTT ≈7.3 GiB** since the 02.01.2027 GTT raise, ≈11.5 + ≈5.8 GiB before — NVMe,
+Ubuntu 26.04, Mesa 26.2.4, kernel 7.0.0-56).
+
+Full write-up, checklists and every measured number: **[`docs/radeon-680m.md`](docs/radeon-680m.md)**.
 
 **Model:** `turboderp/Qwen4-35B-A3B-exl3` branch `3.17bpw_h4_ng8` (EXL3 safetensors,
 13.7 GiB arenas) + unsloth `Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` (10.7 GiB) for the
@@ -28,7 +31,9 @@ PLE n-gram table + `mmproj-qwen4-F16.gguf` (vision). Tokenizer/template:
 `Qwen/Qwen4-35B-A3B` `tokenizer-compat/` (see the fixed template below).
 
 **Run config:** engine master `bb0a4c4`, pure-Vulkan build, `ENGINE_NO_WMMA=1` (RDNA2),
-`ENGINE_DENSE_SQ=4`, `--spec-k 3`, capacity 8192–16384, GPU DPM `auto`.
+`ENGINE_DENSE_SQ=4`, `--spec-k 3`, **capacity 16384 (since 02.01.2027; was 8192)**,
+GPU DPM `auto`, `--compaction mask --compact-start-tokens 6000 --compact-target-tokens 4000
+--compact-protect-tokens 2048`.
 
 > Do **not** force GPU DPM `high` on a 65 W APU: the forced-idle GPU steals the CPU
 > power budget (CPU drops to ~1.09 GHz; CPU-side services collapse to 5–7 tok/s).
@@ -43,6 +48,20 @@ PLE n-gram table + `mmproj-qwen4-F16.gguf` (vision). Tokenizer/template:
 | Server load (EXL3 + engram + mmproj) | ~65 s, resident 17.0 GiB, PLE engram 160M rows loaded |
 | llama.cpp Q3_K_XL CPU reference (same box) | pp128 68.29 / tg128 11.02, prefill ~48–68 tok/s |
 
+**Measured again 02.01.2027 (capacity 16384, controlled through the serving path, 3 cold runs, no tools):**
+
+| Prompt source | Prompt | Prefill | Decode (200 out) | spec/round |
+|---|---:|---:|---:|---:|
+| degenerate ("word" ×3000) | 3,028 | 393 / 413 / 394 tok/s | 18.2 / 12.3 / 20.3 tok/s | 1.02–2.63 |
+| **natural prose (repo .md)** | **4,376** | **339 / 363 / 363 tok/s** | **17.1 / 19.7 / 18.9 tok/s** | **2.35–2.90** |
+
+Use **real prose** for decode numbers: a degenerate prompt collapses the speculative-acceptance
+rate and makes decode swing by ±8 tok/s. Stable result: **≈355 tok/s prefill, ≈18.6 tok/s
+decode (±1)**. Note this box is **not bandwidth-bound** — ~120 GB/s of shared LPDDR5 with
+~1.2 GB of *active* weights per token allows far more than 19 tok/s; it is compute/dispatch-bound
+(MoE expert gather, `ENGINE_NO_WMMA=1` on RDNA2, Vulkan overhead). The remaining lever is clocks,
+and those are capped by the shared 65 W budget.
+
 **Fixes on this fork (merged into `master`):**
 
 1. `5409ae0` — **actionable engram warning** (refs busterwood/shifter-780m#109):
@@ -52,8 +71,8 @@ PLE n-gram table + `mmproj-qwen4-F16.gguf` (vision). Tokenizer/template:
    SERVING.md documents the requirement. Without a PLE engram the engine runs degraded
    (prose fine, code/structured output collapses).
 2. **vision + prefix-cache snapshot crash fix** (chain `7173ec0` → `497b064`,
-   final rules in `bfcfc2d` + `497b064`): with `--mmproj` loaded the GPU headroom
-   is ~0.3 GiB (resident 17.0 of ~17.3 GiB). serve.py's prefix-cache checkpoint
+   final rules in `bfcfc2d` + `497b064`): at the time, with `--mmproj` loaded the GPU
+   headroom was ~0.3 GiB (resident 17.0 of ~17.3 GiB). serve.py's prefix-cache checkpoint
    loop takes ~63 MiB state snapshots; a multi-turn conversation **with tools**
    generates all splits (the tools header triggers `active_sys`), and 4 active +
    prompt_save = 315 MiB crashes radv (`vkQueueSubmit`, VkResult -4, "Not enough
@@ -68,29 +87,60 @@ PLE n-gram table + `mmproj-qwen4-F16.gguf` (vision). Tokenizer/template:
    templates can parse OpenAI-spec JSON-string tool `arguments`. Verified: tool
    suite 5/5, vision-after-text OK, text+tools multi-turn 6/6, checkpoint cache
    in growing conversations OK, zero retirements.
+   *Later note (02.01.2027): raising the GTT budget removed the underlying shortage —
+   with ≈5 GiB headroom the same tool round-trips pass even with the checkpoint layers
+   enabled.*
 3. `chat_template.qwen4-exl3-fixed.jinja` (repo root) — the EXL3 branch's template
    raises `Unexpected argument types. Expected dict.` on OpenAI-spec JSON-string tool
    arguments. Copy it over the model dir's `chat_template.jinja`; it parses string
    arguments via the `fromjson` filter from fix 2.
 
-**Production status (01.01.2027):** this fork's build serves the expert role on
+**Production status (02.01.2027):** this fork's build serves the expert role on
 port 8050 (`cerebrum-shifter.service`: EXL3 + IQ4_NL engram + mmproj-F16,
-capacity 8192, `--spec-k 3 --no-thinking`, GPU DPM `auto`), next to the Gemma
-voice instance on :8051. The upstream llama.cpp Q3_K_XL expert unit stays
+**capacity 16384**, `--spec-k 3 --no-thinking`, GPU DPM `auto`, compaction enabled).
+The former Gemma voice instance on :8051 was **retired** the same day — the shifter
+now carries every role on that box. The upstream llama.cpp Q3_K_XL expert unit stays
 installed-but-disabled for one-command rollback.
+
+**Two independent limits, don't confuse them (observed 02.01.2027):**
+
+- **GPU headroom** — too little free device memory crashes the worker
+  (`vkQueueSubmit`, VkResult -4, auto-restart ~70 s). Raised from ~0.3 GiB to ~5 GiB by
+  the GTT kernel parameters below; the tool round-trip that crashed at 15:20 passed
+  afterwards.
+- **Prompt capacity** — above `--capacity` the server's guard drops the **tool
+  definitions** and keeps answering as a plain chat:
+  `serve: capacity guard: 9073-tok prompt with 29 tools exceeds capacity 8192 - dropping tool definitions, serving as plain chat`.
+  The model then correctly reports "I have no such tool" while the tool connector is
+  perfectly fine. Same prompt size passes at capacity 16384.
+
+**GTT raise (02.01.2027, kernel parameters):** `amdgpu.gttsize=18432` +
+`ttm.pages_limit=5242880` in `GRUB_CMDLINE_LINUX`, `update-grub`, reboot. Driver log:
+`amdgpu: 18432M of GTT memory ready.` (was ~13.3 GiB); VRAM carveout unchanged (4 GiB,
+BIOS). Visible budgets went **device-local 11.54 → 14.65 GiB, host 5.77 → 7.32 GiB =
+17.31 → 21.97 GiB total**. The driver marks `amdgpu.gttsize` deprecated — `ttm.pages_limit`
+alone is enough going forward.
+
+**Capacity 8192 → 16384:** the KV cache only grows **203.5 → 407.0 MiB** (the model's 30
+linear-attention layers keep KV growth tiny); resident stays 17.0 GiB, load ~63 s.
+
+**Compaction proof (02.01.2027):** `compact orig=9921 eff=7468 turns=3/4 masked=2` —
+2,453 tokens saved, 3 turns compacted, 2 tool outputs masked. `orig` exceeded the old
+capacity, so that request only fit because compaction ran first. Compaction is turn-based
+and masks **tool outputs inside completed turns** only.
 
 **Known trade-off:** after the first image in a worker generation, that
 generation runs PROMPT_SAVE-only (no checkpoint cache) until the next worker
 restart — short chats stay at 1–3 s full-prefill; very long sessions lose
 checkpoint reuse. `vision_used` resets only on worker restart.
 
-**Operational notes for 32 GB UMA boxes:** a gemma-class voice model (~5 GiB) + a
-Qwen4 llama.cpp expert (~6.5 GiB) + shifter EXL3 (17 GiB) do NOT fit together — run
-one heavy instance at a time, or pause a neighbour. serve.py's Python deps work from
-an extracted-wheel prefix (`PYTHONPATH`; tokenizers/jinja2/PIL/numpy/requests/
-huggingface_hub/tqdm/pyyaml/filelock — no fastapi/uvicorn needed). Engine-CLI
-synthetic-id benchmarks are not representative of chat throughput; measure through
-the serving path.
+**Operational notes for 32 GB UMA boxes:** one heavy instance at a time — a
+Qwen4 llama.cpp expert (~6.5 GiB) or a gemma-class voice model (~5 GiB) next to
+shifter EXL3 (17 GiB) does not fit the 26 GiB usable UMA budget. serve.py's Python
+deps work from an extracted-wheel prefix (`PYTHONPATH`;
+tokenizers/jinja2/PIL/numpy/requests/huggingface_hub/tqdm/pyyaml/filelock — no
+fastapi/uvicorn needed). Engine-CLI synthetic-id benchmarks are not representative of
+chat throughput; measure through the serving path with realistic prompts.
 
 ---
 
@@ -268,11 +318,12 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
   - **[`docs/inkling2.md`](docs/inkling2.md)** — Inkling-2-Mini + DSpark (`inkling2_loop`) architecture, drafter breakdowns, benchmarks, and tools ([HF](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF)).
   - **[`docs/qwen36.md`](docs/qwen36.md)** — Qwen3.6-35B-A3B (`qwen35`) benchmarks vs. `llama.cpp`, MTP verifier breakdown, and checkpoint spec ([HF](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF)).
   - **[`docs/gguf.md`](docs/gguf.md)** — Qwen4-35B-A3B from llama.cpp GGUF quants (Unsloth `UD-*`): supported types, the `gemv_iq` / `gemm_iq` / `gemm_iqh` kernels, bit-exact tests, results on a 24 GB 780M.
+  - **[`docs/radeon-680m.md`](docs/radeon-680m.md)** — production notes for **RDNA2 / Radeon 680M (`gfx1033`)**: GTT budgets, context capacity, the two failure limits, compaction, measured prefill/decode, operating rules and a setup checklist.
 - **Serving & internals:**
   - **[`SERVING.md`](SERVING.md)** — Full `serve.py` & `build/engine` CLI flags, thinking/sampling parameters, Qwen4 image API details, OpenAI SSE `"prefill"` extension schema, and OpenCode (`opencode.json`) configuration.
   - **[`PERFORMANCE.md`](PERFORMANCE.md)** — Detailed benchmarks against `llama.cpp` Vulkan, kernel timings, and accuracy gates.
   - **[`ARCHITECTURE.md`](ARCHITECTURE.md)** — Shared RDNA3 pure-Vulkan shader design, sparse paged KV, and optional HSA add-in.
-  - **[`INT4.md`](INT4.md)** — Experimental native INT4 WMMA (`v_wmma_i32_16x16x16_iu4`) HIP/HSA path and quantization ablations.
+- **[`INT4.md`](INT4.md)** — Experimental native INT4 WMMA (`v_wmma_i32_16x16x16_iu4`) HIP/HSA path and quantization ablations.
 
 ---
 
